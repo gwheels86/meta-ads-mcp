@@ -10,6 +10,8 @@ import {
 } from "./errors.js";
 import type { MetaApiResponse } from "./types/common.js";
 import { collectAllPages } from "./paginator.js";
+import { classify } from "../policy/classify.js";
+import { gateWrite, markExecuted } from "../policy/envelope.js";
 
 const DEFAULT_API_VERSION = "v25.0";
 const DEFAULT_BASE_URL = "https://graph.facebook.com";
@@ -192,6 +194,30 @@ export class MetaApiClient {
     const isWrite =
       (method === "POST" || method === "DELETE") &&
       accountId !== undefined;
+
+    // ── Spend-envelope policy gate (fork divergence) ─────────────────────
+    // EVERY write (POST/DELETE, account-scoped or not) is classified and
+    // evaluated against the approved spend envelope BEFORE any request is
+    // made, and audited to meta_ad_actions. Verdicts other than 'allowed'
+    // throw. GETs are unaffected. Fails closed when the policy store
+    // (CI_SUPABASE_URL / CI_SUPABASE_SERVICE_KEY) is unreachable.
+    let policyActionId: number | null = null;
+    if (method === "POST" || method === "DELETE") {
+      const action = await classify(
+        method,
+        path,
+        parseWriteBody(options?.body),
+        (p, params) => this.get<Record<string, unknown>>(p, params),
+      );
+      const gate = await gateWrite(action);
+      policyActionId = gate.actionId;
+      if (gate.verdict !== "allowed") {
+        throw new Error(
+          `Spend-envelope policy gate refused ${method} ${path}: verdict=${gate.verdict} — ${gate.reason}`,
+        );
+      }
+    }
+
     if (isWrite) {
       await this.writePacer.acquire(tokenHash, accountId);
     }
@@ -200,6 +226,48 @@ export class MetaApiClient {
     await this.rateLimiter.waitIfNeeded(context);
 
     const reqUrl = skipTokenParam ? url : this.appendToken(url, token);
+
+    if (policyActionId !== null) {
+      try {
+        const result = await this.runRequestLoop<T>(
+          method,
+          reqUrl,
+          path,
+          options,
+          context,
+          circuitContext,
+        );
+        await markExecuted(policyActionId, result, true);
+        return result;
+      } catch (error) {
+        await markExecuted(
+          policyActionId,
+          { error: error instanceof Error ? error.message : String(error) },
+          false,
+        );
+        throw error;
+      }
+    }
+
+    return this.runRequestLoop<T>(
+      method,
+      reqUrl,
+      path,
+      options,
+      context,
+      circuitContext,
+    );
+  }
+
+  private async runRequestLoop<T>(
+    method: string,
+    reqUrl: string,
+    path: string,
+    options: RequestInit | undefined,
+    context: RequestContext,
+    circuitContext: CircuitContext,
+  ): Promise<T> {
+    const { tokenHash, accountId } = context;
 
     // POST to /act_<id>/<collection> creates new resources without native
     // idempotency on Meta's side — retrying a timeout/5xx/network error can
@@ -405,6 +473,55 @@ export class MetaApiClient {
       );
     }
   }
+}
+
+/**
+ * Reconstruct a key/value view of a write request's body for policy
+ * classification. Handles the three encodings this client produces:
+ * JSON strings (post), URL-encoded strings (postForm), and FormData
+ * (postMultipart). The access_token is never exposed to the classifier.
+ */
+function parseWriteBody(body: BodyInit | null | undefined): Record<string, unknown> | undefined {
+  if (body == null) return undefined;
+
+  if (typeof body === "string") {
+    const trimmed = body.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    return searchParamsToRecord(new URLSearchParams(trimmed));
+  }
+
+  if (body instanceof URLSearchParams) {
+    return searchParamsToRecord(body);
+  }
+
+  if (body instanceof FormData) {
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of body.entries()) {
+      if (key === "access_token") continue;
+      if (typeof value === "string") out[key] = value;
+    }
+    return out;
+  }
+
+  return undefined;
+}
+
+function searchParamsToRecord(params: URLSearchParams): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of params.entries()) {
+    if (key === "access_token") continue;
+    out[key] = value;
+  }
+  return out;
 }
 
 /**

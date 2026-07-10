@@ -44,6 +44,32 @@ It is **compliance-first**. Every Meta throttling header (`X-App-Usage`, `X-Busi
 
 It is **deploy-ready**. Stateless Streamable HTTP transport, Docker image, GitHub Actions workflow that ships to Google Cloud Run with Workload Identity Federation, gitleaks-scanned on every push, masked health checks. Or run it via `stdio` for single-tenant local use with Claude Desktop.
 
+## Spend-envelope policy gate (fork divergence)
+
+> This fork diverges from upstream: **every write to the Meta Graph API (POST/DELETE) passes through a spend-envelope policy gate before the request is made.** GET requests are unaffected. The gate is a TypeScript port of `central-intelligence/lib/ad-policy.js` (founder decision 2026-07-09) and lives in `src/policy/` with its hook in `src/meta/client.ts` `execute()`.
+
+**Environment variables**
+
+| Variable | Purpose |
+| --- | --- |
+| `META_ACCESS_TOKEN` | Meta Graph API access token (stdio / single-tenant mode). |
+| `CI_SUPABASE_URL` | URL of the tenant's Supabase project holding the policy store. |
+| `CI_SUPABASE_SERVICE_KEY` | Service-role key for that project. |
+
+**Verdicts.** Each write is classified (`pause`, `resume`, `budget_increase`, `budget_decrease`, `create`, `rule_install`, `spend_cap_set`) and evaluated to `allowed`, `blocked`, or `needs_greg`:
+
+- Spend-reducing actions (`pause`, `budget_decrease`) are always allowed; backstop `rule_install` is always allowed.
+- `create` is allowed only when the object is created `PAUSED`; anything created active routes to Greg.
+- `resume` and `budget_increase` require an approved envelope (`envelope_monthly_cap`, `envelope_max_change_pct`, `envelope_min_hours_between_increases` in `meta_ad_settings`) with monthly-cap headroom; increases are bounded per-change and by cadence against the last executed increase on the same target.
+- `DELETE` and any write the classifier cannot positively identify are **forced to `needs_greg`** — an unclassified write is never allowed.
+- Verdicts other than `allowed` throw before any request reaches Meta.
+
+**Fail-closed behavior.** If `CI_SUPABASE_URL` / `CI_SUPABASE_SERVICE_KEY` are unset, or the policy store is unreachable, or the audit row cannot be written, every spend-enabling write evaluation returns `blocked` (`policy store unreachable — failing closed`). Reads work without the policy store. This also means upstream's write-path unit tests fail without a policy store — by design.
+
+**Audit table.** Every evaluation — allowed or not — is recorded in the tenant's `meta_ad_actions` table (actor `mcp-session`, action type, target level/id, before/after values, verdict, reason). Executed writes are marked with the Meta API response; failed ones record the error with `executed=false`. Schema: `central-intelligence/supabase/migrations/20260709_170000_meta_envelope_and_audit.sql`.
+
+**Policy unit checks:** `npm run build && node scripts/test-policy.mjs` (no database or network required).
+
 ## Who is this for?
 
 - **Marketing agencies** that manage many client ad accounts and want one AI assistant that can act across all of them.
