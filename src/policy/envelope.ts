@@ -54,7 +54,9 @@ export interface PolicyRequest {
   createStatus?: string;
 }
 
-// Valid action_type values per the meta_ad_actions CHECK constraint.
+// Valid action_type values per the meta_ad_actions CHECK constraint
+// (extended 2026-07-09 with 'delete'/'unclassified' — migration
+// 20260709_210000_meta_ad_actions_extend_enum, applied to WGR + AIGE).
 const AUDITABLE_ACTION_TYPES = new Set([
   "pause",
   "resume",
@@ -63,6 +65,8 @@ const AUDITABLE_ACTION_TYPES = new Set([
   "rule_install",
   "spend_cap_set",
   "create",
+  "delete",
+  "unclassified",
 ]);
 
 // ─── Lazy Supabase client ────────────────────────────────────────────────────
@@ -247,11 +251,10 @@ export function evaluate(req: PolicyRequest, ctx: PolicyContext): GateResult {
 /**
  * Insert a meta_ad_actions audit row (actor 'mcp-session') for an evaluated
  * write. Returns the action_id, or null if the row could not be written
- * (logged explicitly — never silent).
- *
- * Note: forced classifications (DELETE, unclassified writes) carry action
- * types outside the meta_ad_actions CHECK constraint; those are logged to the
- * server log instead of the table (the write itself is refused regardless).
+ * (logged explicitly — never silent). All action types, including forced
+ * classifications (delete/unclassified), are table-auditable since the
+ * 2026-07-09 enum extension; the AUDITABLE_ACTION_TYPES check remains as a
+ * guard against future types outrunning the DB constraint.
  */
 export async function writeAudit(
   supabase: SupabaseClient,
